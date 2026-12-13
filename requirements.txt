@@ -1,0 +1,8 @@
+faster-whisper>=1.1
+sounddevice>=0.5
+numpy
+requests
+pyttsx3>=2.98
+comtypes; sys_platform == "win32"
+ddgs>=9.0
+playwright>=1.48
