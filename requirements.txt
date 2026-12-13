@@ -3,6 +3,9 @@ sounddevice>=0.5
 numpy
 requests
 pyttsx3>=2.98
+piper-tts>=1.9
+openwakeword>=0.6
+onnxruntime>=1.17
 comtypes; sys_platform == "win32"
 ddgs>=9.0
 playwright>=1.48

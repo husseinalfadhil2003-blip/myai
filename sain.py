@@ -36,12 +36,15 @@ DEFAULT_SETTINGS = {
     "your_name": "",              # how Sain should call you; empty = "sir"
     "ollama_url": "http://localhost:11434",
     "model": "",                  # empty = pick your Gemma model automatically
-    "whisper_model": "base.en",   # "tiny.en" fastest, "small.en" more accurate,
+    "whisper_model": "small.en",  # "base.en" faster, "medium.en" most accurate,
                                   # "small" for languages other than English
     "language": "en",             # the language you speak: "en", "ar", ...
     "wake_words": ["sain", "sane", "sayin", "sein", "saint", "sayne", "sign"],
-    "voice_rate": 185,
-    "silence_seconds": 1.0,
+    "wake_model": "",             # openWakeWord model: a file in data/wakewords
+                                  # is used automatically; or e.g. "hey_jarvis"
+    "voice": "en_US-ryan-high",   # Piper voice, pick it in the app
+    "voice_speed": 1.0,
+    "silence_seconds": 0.9,
     "confirm_before_sending": True,  # read WhatsApp replies to you before sending
     "auto_update": True,
     "personality": (
@@ -59,9 +62,21 @@ def load_settings():
             settings.update(json.load(f))
     except (OSError, ValueError):
         pass
-    with open(path, "w", encoding="utf-8") as f:  # adds any new settings
-        json.dump(settings, f, indent=2, ensure_ascii=False)
+    if settings.get("settings_version", 1) < 2:   # upgrade older installs
+        if settings.get("whisper_model") == "base.en":
+            settings["whisper_model"] = "small.en"
+        settings.pop("voice_rate", None)
+        if settings.get("silence_seconds") == 1.0:
+            settings["silence_seconds"] = 0.9
+    settings["settings_version"] = 2
+    save_settings(settings)
     return settings
+
+
+def save_settings(settings):
+    path = os.path.join(DATA, "settings.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2, ensure_ascii=False)
 
 
 S = load_settings()
@@ -157,74 +172,16 @@ def clean_for_speech(text):
     return text.strip()
 
 
-def speak(text):
+def speak_basic(text):
+    """Fallback robot voice (Windows built-in), only used if Piper can't load."""
     text = clean_for_speech(text)
     if not text:
         return
     import pyttsx3
     engine = pyttsx3.init()  # a fresh engine each time avoids a Windows hang
-    engine.setProperty("rate", S["voice_rate"])
-    for v in engine.getProperty("voices"):
-        if any(k in (v.name or "").lower() for k in ("george", "ryan", "daniel", "uk")):
-            engine.setProperty("voice", v.id)
-            break
     engine.say(text)
     engine.runAndWait()
     engine.stop()
-
-
-# ----------------------------------------------------------------------------
-# Listening
-# ----------------------------------------------------------------------------
-class Ears:
-    def __init__(self):
-        import numpy as np
-        import sounddevice as sd
-        from faster_whisper import WhisperModel
-        self.np, self.sd = np, sd
-        self.whisper = WhisperModel(S["whisper_model"], device="cpu", compute_type="int8")
-        self.threshold = 0.01
-
-    def calibrate(self):
-        audio = self.sd.rec(int(SAMPLE_RATE * 1.0), samplerate=SAMPLE_RATE,
-                            channels=1, dtype="float32")
-        self.sd.wait()
-        noise = float(self.np.sqrt(self.np.mean(audio ** 2)))
-        self.threshold = max(noise * 3.0, 0.01)
-
-    def listen(self, on_level=None, should_stop=None, on_start=None, max_seconds=20):
-        """Wait for speech, record until you stop talking, return the text.
-        Returns "" early if should_stop() becomes true before you start talking."""
-        np, sd = self.np, self.sd
-        block = int(SAMPLE_RATE * 0.03)
-        frames, started, silent, pre = [], False, 0.0, []
-        start_time = None
-        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
-                            dtype="float32", blocksize=block) as stream:
-            while True:
-                data, _ = stream.read(block)
-                level = float(np.sqrt(np.mean(data ** 2)))
-                if on_level:
-                    on_level(min(1.0, level / (self.threshold * 6)))
-                if not started:
-                    if should_stop and should_stop():
-                        return ""
-                    pre = (pre + [data])[-10:]  # keep 0.3s before you start
-                    if level > self.threshold:
-                        started, frames, start_time = True, list(pre), time.time()
-                        if on_start:
-                            on_start()
-                    continue
-                frames.append(data)
-                silent = silent + 0.03 if level < self.threshold else 0.0
-                if silent >= S["silence_seconds"] or time.time() - start_time > max_seconds:
-                    break
-        audio = np.concatenate(frames).flatten()
-        if len(audio) < SAMPLE_RATE * 0.4:
-            return ""
-        segments, _ = self.whisper.transcribe(audio, language=S["language"] or None,
-                                              beam_size=1, vad_filter=True)
-        return " ".join(s.text for s in segments).strip()
 
 
 def strip_wake_word(text):
@@ -254,6 +211,8 @@ class Brain(threading.Thread):
         self.mic_on = True
         self.voice_on = True
         self.ears = None
+        self.mouth = None
+        self.interrupted = False
         self.model = None
         self.tools_ok = True
         self.memory = skills.Memory(DATA)
@@ -273,16 +232,50 @@ class Brain(threading.Thread):
     def idle_text(self):
         if not self.ears or not self.mic_on:
             return "Ready. Type a message below."
-        return 'Listening. Say "Sain" and your question.' if self.wake_word \
-            else "Listening. Just talk."
+        if not self.wake_word:
+            return "Listening. Just talk."
+        if self.ears.has_wake_model:
+            return f'Say "{self.ears.wake_name.replace("_", " ").title()}" to wake me.'
+        return 'Listening. Say "Sain" and your question.'
 
     def say(self, text):
-        if self.voice_on:
-            try:
-                speak(text)
-            except Exception as e:  # never let the voice crash the app
-                self.log("sys", f"Voice problem: {e}")
-                self.voice_on = False
+        """Start saying a sentence (returns while it plays, see finish_speaking)."""
+        if not self.voice_on or self.interrupted:
+            return
+        try:
+            if self.mouth:
+                self.mouth.say(clean_for_speech(text))
+            else:
+                speak_basic(text)
+        except Exception as e:  # never let the voice crash the app
+            self.log("sys", f"Voice problem: {e}")
+            self.voice_on = False
+
+    def finish_speaking(self):
+        if self.mouth:
+            self.mouth.wait()
+
+    def interrupt(self):
+        """Stop talking right now (click the core, or press Esc)."""
+        self.interrupted = True
+        if self.mouth:
+            self.mouth.stop()
+
+    def load_voice(self, name):
+        self.state("boot", "Loading my voice...\nThe first time, this downloads about 100 MB.")
+        try:
+            import audio
+            if self.mouth is None:
+                self.mouth = audio.Mouth(DATA, name, S["voice_speed"])
+            else:
+                self.mouth.load(name)
+            S["voice"] = name
+            save_settings(S)
+            return True
+        except Exception as e:
+            self.log("sys", f"Couldn't load the voice {name} ({e}). "
+                            "Using the basic Windows voice for now.")
+            return False
 
     # -- conversation history (kept between restarts) ---------------------
     def load_history(self):
@@ -321,20 +314,24 @@ class Brain(threading.Thread):
         self.log("sys", f"Connected to Ollama, using {self.model}. "
                         f"I know {len(self.memory.facts)} thing(s) about you.")
 
+        self.load_voice(S["voice"])
+
         self.state("boot", "Loading speech recognition...\n"
-                           "The first time, this downloads about 150 MB.")
+                           "The first time, this downloads about 500 MB.")
         try:
-            self.ears = Ears()
-            self.state("boot", "Measuring room noise. Stay quiet for a second...")
-            self.ears.calibrate()
+            import audio
+            self.ears = audio.Ears(DATA, S["whisper_model"], S["language"], S["wake_model"])
+            if self.ears.has_wake_model:
+                self.log("sys", f"Wake word ready: {self.ears.wake_name}")
         except Exception as e:
             self.ears = None
             self.log("sys", f"Microphone not available ({e}). You can still type.")
 
         greet = f"At your service, {S['your_name'] or 'sir'}."
-        self.state("speaking", "Speaking")
+        self.state("speaking", "Speaking  (click the circle to stop me)")
         self.log("sain", greet)
         self.say(greet)
+        self.finish_speaking()
 
         while True:
             self.maybe_update()
@@ -343,6 +340,14 @@ class Brain(threading.Thread):
                 continue
             if text == "__whatsapp__":
                 self.connect_whatsapp()
+            elif text.startswith("__voice__:"):
+                if self.load_voice(text.split(":", 1)[1]):
+                    self.interrupted = False
+                    if self.mouth:
+                        self.mouth.stopped = False
+                    self.state("speaking", "Speaking  (click the circle to stop me)")
+                    self.say("Hello. This is how I sound now.")
+                    self.finish_speaking()
             elif not self.handle(text):
                 break
         self.ui.put(("quit",))
@@ -366,12 +371,27 @@ class Brain(threading.Thread):
         except Exception as e:
             self.log("sys", f"WhatsApp problem: {e}")
 
-    def listen_once(self, should_stop=None, status=None):
+    def listen_once(self, should_stop=None, status=None, wait_seconds=None):
+        """Record one sentence and return its text."""
+        self.finish_speaking()
         level = lambda v: self.ui.put(("level", v))
         heard = lambda: self.state("hearing", "Hearing you...")
         if status:
             self.state("listening", status)
-        return self.ears.listen(level, should_stop, heard)
+        audio_in = self.ears.record(should_stop, level, heard,
+                                    silence_seconds=S["silence_seconds"],
+                                    wait_seconds=wait_seconds)
+        if audio_in is None:
+            return ""
+        self.state("thinking", "Understanding...")
+        return self.ears.transcribe(audio_in)
+
+    def wake_chime(self):
+        try:
+            if self.mouth and self.voice_on:
+                self.mouth.chime()
+        except Exception:
+            pass
 
     def next_input(self):
         try:
@@ -386,20 +406,30 @@ class Brain(threading.Thread):
                 return ""
         stop = lambda: (not self.typed.empty()) or not self.mic_on
         try:
-            text = self.listen_once(stop, self.idle_text())
-            if not text:
-                return ""
-            if self.wake_word:
-                heard, text = strip_wake_word(text)
-                if not heard:
+            self.finish_speaking()
+            if self.wake_word and self.ears.has_wake_model:
+                # openWakeWord listens for the wake word, then we record the question
+                self.state("listening", self.idle_text())
+                if not self.ears.wait_for_wake_word(stop, lambda v: self.ui.put(("level", v))):
                     return ""
-                if not text:  # just "Sain": answer, then wait for the question
-                    self.state("speaking", "Speaking")
-                    self.log("sain", "Yes?")
-                    self.say("Yes?")
-                    text = self.listen_once(None, "Listening for your question...")
-                    if not text:
+                self.wake_chime()
+                text = self.listen_once(None, "Yes? I'm listening...", wait_seconds=6)
+                if not text:
+                    return ""
+                text = strip_wake_word(text)[1]
+            else:
+                text = self.listen_once(stop, self.idle_text())
+                if not text:
+                    return ""
+                if self.wake_word:
+                    heard, text = strip_wake_word(text)
+                    if not heard:
                         return ""
+                    if not text:  # just "Sain": chime, then wait for the question
+                        self.wake_chime()
+                        text = self.listen_once(None, "Yes? I'm listening...", wait_seconds=6)
+                        if not text:
+                            return ""
         except Exception as e:
             self.log("sys", f"Microphone problem: {e}. You can still type.")
             self.ears = None
@@ -415,6 +445,7 @@ class Brain(threading.Thread):
         self.state("confirm", "Send it?  Say yes or no, or use the buttons.")
         self.log("sain", question)
         self.say(question)
+        self.finish_speaking()
         deadline = time.time() + 90
         try:
             while time.time() < deadline:
@@ -432,6 +463,7 @@ class Brain(threading.Thread):
                         if YES.search(text):
                             return True
                         self.say("Sorry, yes or no?")
+                        self.finish_speaking()
                 else:
                     try:
                         return self.answers.get(timeout=0.5)
@@ -488,11 +520,15 @@ class Brain(threading.Thread):
 
     # -- answering --------------------------------------------------------
     def handle(self, text):
+        self.interrupted = False
+        if self.mouth:
+            self.mouth.stopped = False
         low = text.lower().strip(" .!?")
         if re.fullmatch(r"(goodbye|bye|shut down|exit|quit)( sain)?", low):
-            self.state("speaking", "Speaking")
+            self.state("speaking", "Speaking  (click the circle to stop me)")
             self.log("sain", "Goodbye.")
             self.say("Goodbye.")
+            self.finish_speaking()
             return False
         if low in ("forget this conversation", "new conversation", "clear the chat"):
             self.history = []
@@ -522,9 +558,10 @@ class Brain(threading.Thread):
                         self.ui.put(("log_more", sentence + " "))
                         said.append(sentence)
                         spoke_any = True
-                        self.state("speaking", "Speaking")
+                        if self.interrupted:
+                            break
+                        self.state("speaking", "Speaking  (click the circle to stop me)")
                         self.say(sentence)
-                        self.state("thinking", "Thinking...")
                 except NoToolSupport:
                     self.tools_ok = False
                     self.log("sys", "This model doesn't support tools in your Ollama "
@@ -535,8 +572,9 @@ class Brain(threading.Thread):
                 if calls:
                     entry["tool_calls"] = calls
                 self.history.append(entry)
-                if not calls:
+                if not calls or self.interrupted:
                     break
+                self.finish_speaking()
                 for call in calls:
                     fn = call.get("function", {})
                     args = fn.get("arguments") or {}
@@ -548,9 +586,12 @@ class Brain(threading.Thread):
                     result = self.run_tool(fn.get("name", ""), args)
                     self.history.append({"role": "tool", "tool_name": fn.get("name", ""),
                                          "content": str(result)[:8000]})
-            if not spoke_any:
+            if not spoke_any and not self.interrupted:
                 self.log("sain", "Done.")
                 self.say("Done.")
+            self.finish_speaking()
+            if self.interrupted:
+                self.log("sys", "Stopped.")
         except (requests.RequestException, RuntimeError) as e:
             self.log("sys", f"Problem talking to Ollama: {e}")
         self.save_history()
@@ -604,7 +645,7 @@ class App:
 
         root.title("Sain")
         root.configure(bg=BG)
-        root.geometry("580x840")
+        root.geometry("600x840")
         root.minsize(460, 640)
         ico = os.path.join(HERE, "sain.ico")
         if os.path.exists(ico):
@@ -666,8 +707,20 @@ class App:
         opts = tk.Frame(root, bg=BG)
         opts.pack(fill="x", padx=16, pady=(4, 4))
         self.toggle(opts, "Mic", lambda on: setattr(self.brain, "mic_on", on))
-        self.toggle(opts, 'Wait for "Sain"', lambda on: setattr(self.brain, "wake_word", on))
+        self.toggle(opts, 'Wake word', lambda on: setattr(self.brain, "wake_word", on))
         self.toggle(opts, "Voice", lambda on: setattr(self.brain, "voice_on", on))
+
+        # voice picker (Piper voices)
+        import audio
+        names = list(audio.VOICES)
+        current = next((k for k, v in audio.VOICES.items() if v == S["voice"]), names[0])
+        self.voice_var = tk.StringVar(value=current)
+        pick = tk.OptionMenu(opts, self.voice_var, *names, command=self.pick_voice)
+        pick.configure(bg="#2a333b", fg="white", activebackground="#3a454f",
+                       activeforeground="white", relief="flat", font=self.f_small,
+                       highlightthickness=0, bd=0)
+        pick["menu"].configure(bg=PANEL, fg=TEXT, font=self.f_small)
+        pick.pack(side="right")
         more = tk.Frame(root, bg=BG)
         more.pack(fill="x", padx=16, pady=(4, 14))
         self.button(more, "Connect WhatsApp", lambda: self.brain.typed.put("__whatsapp__"),
@@ -676,6 +729,11 @@ class App:
                     small=True).pack(side="left", padx=(0, 8))
         self.button(more, "Settings", lambda: self.open_data("settings.json"),
                     small=True).pack(side="left")
+
+        # click the glowing core (or press Esc) to make Sain stop talking
+        self.canvas.bind("<Button-1>", lambda e: self.brain.interrupt())
+        root.bind("<Escape>", lambda e: self.brain.interrupt())
+        self.canvas.configure(cursor="hand2")
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.brain.start()
@@ -709,6 +767,12 @@ class App:
         btn.configure(command=click)
         paint()
         btn.pack(side="left", padx=(0, 8))
+
+    def pick_voice(self, label):
+        import audio
+        self.write("sys", f"Switching voice to {label}...")
+        self.brain.interrupt()
+        self.brain.typed.put("__voice__:" + audio.VOICES[label])
 
     def open_data(self, name):
         path = os.path.join(DATA, name)
