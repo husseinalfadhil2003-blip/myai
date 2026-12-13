@@ -1,0 +1,100 @@
+# Trains Sain's wake word with openWakeWord (https://github.com/dscripka/openWakeWord)
+# and saves the model to wakewords/, so every installed Sain gets it by auto-update.
+# Run it from the Actions tab: "Train wake word" > Run workflow.
+name: Train wake word
+
+on:
+  workflow_dispatch:
+    inputs:
+      phrase:
+        description: "Wake phrase"
+        default: "hey sain"
+      samples:
+        description: "Synthetic examples to generate (more = better, slower)"
+        default: "3000"
+      steps:
+        description: "Training steps"
+        default: "20000"
+
+permissions:
+  contents: write
+
+jobs:
+  train:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 345
+    env:
+      WORK: /mnt/work
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p $WORK && sudo chown $USER $WORK
+          df -h / /mnt
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install training tools
+        run: |
+          pip install --upgrade pip
+          pip install torch==2.1.2 torchaudio==2.1.2 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" piper-phonemize==1.1.0 webrtcvad mutagen==1.47.0 torchinfo==1.8.0 \
+            torchmetrics==1.2.0 speechbrain==0.5.14 audiomentations==0.33.0 \
+            torch-audiomentations==0.11.0 acoustics==0.2.6 pronouncing==0.2.0 \
+            datasets==2.14.6 "huggingface_hub<0.24" "fsspec<=2023.10.0" deep-phonemizer==0.0.19 \
+            onnxruntime onnx scipy scikit-learn tqdm pyyaml soundfile librosa requests
+          cd $WORK
+          git clone --depth 1 --branch v0.6.0 https://github.com/dscripka/openWakeWord openwakeword
+          pip install --no-deps -e ./openwakeword
+          M=openwakeword/openwakeword/resources/models; mkdir -p $M
+          for f in embedding_model.onnx melspectrogram.onnx; do
+            wget -q https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$f -O $M/$f
+          done
+          git clone --depth 1 --branch v2.0.0 https://github.com/rhasspy/piper-sample-generator
+          wget -q https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt \
+            -O piper-sample-generator/models/en_US-libritts_r-medium.pt
+
+      - name: Download training data
+        run: |
+          cd $WORK
+          mkdir -p audioset
+          for part in bal_train09 bal_train08; do
+            wget -q -O audioset/$part.tar https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/$part.tar
+            tar -xf audioset/$part.tar -C audioset && rm audioset/$part.tar
+          done
+          python $GITHUB_WORKSPACE/training/prepare_data.py $WORK
+          rm -rf audioset
+          wget -q https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/validation_set_features.npy
+          wget -q https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/openwakeword_features_ACAV100M_2000_hrs_16bit.npy
+          ls -la $WORK; df -h /mnt
+
+      - name: Train
+        run: |
+          cd $WORK
+          python $GITHUB_WORKSPACE/training/make_config.py $WORK "${{ inputs.phrase }}" ${{ inputs.samples }} ${{ inputs.steps }}
+          python openwakeword/openwakeword/train.py --training_config my_model.yaml --generate_clips
+          python openwakeword/openwakeword/train.py --training_config my_model.yaml --augment_clips
+          python openwakeword/openwakeword/train.py --training_config my_model.yaml --train_model
+          ls -la my_custom_model
+
+      - name: Save the model to the repository
+        run: |
+          NAME=$(echo "${{ inputs.phrase }}" | tr ' ' '_')
+          mkdir -p wakewords
+          cp $WORK/my_custom_model/$NAME.onnx wakewords/$NAME.onnx
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git add wakewords/$NAME.onnx
+          git commit -m "Add trained wake word model: ${{ inputs.phrase }}"
+          git push
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wakeword-model
+          path: /mnt/work/my_custom_model/*.onnx
+          if-no-files-found: ignore
