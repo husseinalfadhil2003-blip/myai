@@ -48,10 +48,10 @@ try:  # AudioSet: a couple of the balanced-train parts
 except Exception as e:
     print("AudioSet unavailable:", repr(e))
 
-try:  # Free Music Archive: about 2 hours of music
+try:  # Free Music Archive: about 6 hours of music
     fma = datasets.load_dataset("rudraml/fma", name="small", split="train", streaming=True)
     fma = iter(fma.cast_column("audio", datasets.Audio(sampling_rate=16000)))
-    for i in tqdm(range(240), desc="music"):
+    for i in tqdm(range(720), desc="music"):
         row = next(fma)
         save(os.path.join("background", f"fma_{i}.wav"), row["audio"]["array"])
         got += 1
