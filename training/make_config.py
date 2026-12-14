@@ -24,6 +24,7 @@ config.update({
     "target_accuracy": 0.7,
     "target_recall": 0.5,
     "target_false_positives_per_hour": 0.2,
+    "max_negative_weight": 3000,
 })
 yaml.safe_dump(config, open(f"{work}/my_model.yaml", "w"))
 print(yaml.safe_dump(config))

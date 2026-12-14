@@ -50,8 +50,6 @@ jobs:
           cd $WORK
           git clone --depth 1 --branch v0.6.0 https://github.com/dscripka/openWakeWord openwakeword
           pip install --no-deps -e ./openwakeword
-          # train.py's --convert_to_tflite flag is always on (default="False" is truthy); we only need ONNX
-          sed -i 's/if args.convert_to_tflite:/if args.convert_to_tflite is True:/' openwakeword/openwakeword/train.py
           M=openwakeword/openwakeword/resources/models; mkdir -p $M
           for f in embedding_model.onnx melspectrogram.onnx; do
             wget -q https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$f -O $M/$f
@@ -72,7 +70,11 @@ jobs:
           python $GITHUB_WORKSPACE/training/make_config.py $WORK "${{ inputs.phrase }}" ${{ inputs.samples }} ${{ inputs.steps }}
           python openwakeword/openwakeword/train.py --training_config my_model.yaml --generate_clips
           python openwakeword/openwakeword/train.py --training_config my_model.yaml --augment_clips
-          python openwakeword/openwakeword/train.py --training_config my_model.yaml --train_model
+          # train.py always tries a TFLite export at the end (needs TensorFlow); we only need
+          # the ONNX model, so that last step may fail as long as the .onnx file exists
+          NAME=$(echo "${{ inputs.phrase }}" | tr ' ' '_')
+          python openwakeword/openwakeword/train.py --training_config my_model.yaml --train_model \
+            || test -f my_custom_model/$NAME.onnx
           ls -la my_custom_model
 
       - name: Save the model to the repository
