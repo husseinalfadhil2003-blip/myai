@@ -159,21 +159,38 @@ class Ears:
         return self.sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
                                    blocksize=FRAME)
 
-    def wait_for_wake_word(self, should_stop=None, on_level=None, threshold=0.5):
-        """Listen until the wake word model fires. Returns True, or False if stopped."""
+    def wait_for_wake_word(self, should_stop=None, on_level=None, threshold=0.5,
+                           confirm_words=None):
+        """Listen until the wake word model fires. Returns True, or False if stopped.
+
+        If confirm_words is given, a quick Whisper check of the last two seconds
+        must hear one of them too, which removes most false wake-ups."""
         self.oww.reset()
+        recent = []
         with self._stream() as stream:
             while True:
                 data, _ = stream.read(FRAME)
-                frame = data[:, 0]
+                frame = data[:, 0].copy()
+                recent = (recent + [frame])[-25:]  # last 2 seconds
                 if on_level:
                     on_level(min(1.0, float(np.abs(frame).mean()) / 1500))
                 scores = self.oww.predict(frame)
                 if max(scores.values()) >= threshold:
                     self.oww.reset()
-                    return True
+                    if not confirm_words or self._heard_any(recent, confirm_words):
+                        return True
+                    recent = []
                 if should_stop and should_stop():
                     return False
+
+    def _heard_any(self, frames, words):
+        audio = np.concatenate(frames).astype(np.float32) / 32768.0
+        segments, _ = self.whisper.transcribe(
+            audio, language=self.language, beam_size=1, vad_filter=False,
+            initial_prompt=f"Hey {self.name_hint}." if self.name_hint else None,
+            condition_on_previous_text=False)
+        text = " ".join(s.text for s in segments).lower()
+        return any(w in text for w in words)
 
     def record(self, should_stop=None, on_level=None, on_start=None,
                silence_seconds=0.9, max_seconds=25, wait_seconds=None):

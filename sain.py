@@ -40,6 +40,7 @@ DEFAULT_SETTINGS = {
                                   # "small" for languages other than English
     "language": "en",             # the language you speak: "en", "ar", ...
     "wake_words": ["sain", "sane", "sayin", "sein", "saint", "sayne", "sign"],
+    "wake_threshold": 0.5,        # openWakeWord sensitivity: lower = easier to wake
     "wake_model": "",             # openWakeWord model: a file in data/wakewords
                                   # is used automatically; or e.g. "hey_jarvis"
     "voice": "en_US-ryan-high",   # Piper voice, pick it in the app
@@ -410,7 +411,9 @@ class Brain(threading.Thread):
             if self.wake_word and self.ears.has_wake_model:
                 # openWakeWord listens for the wake word, then we record the question
                 self.state("listening", self.idle_text())
-                if not self.ears.wait_for_wake_word(stop, lambda v: self.ui.put(("level", v))):
+                if not self.ears.wait_for_wake_word(stop, lambda v: self.ui.put(("level", v)),
+                                                    threshold=S["wake_threshold"],
+                                                    confirm_words=S["wake_words"]):
                     return ""
                 self.wake_chime()
                 text = self.listen_once(None, "Yes? I'm listening...", wait_seconds=6)
