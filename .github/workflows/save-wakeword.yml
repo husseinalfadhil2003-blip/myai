@@ -1,0 +1,33 @@
+# Saves a wake word model from an earlier "Train wake word" run into wakewords/
+name: Save wake word from a run
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run id of the training run"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wakeword-model
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: wakewords
+      - run: |
+          ls -la wakewords
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git add wakewords/*.onnx
+          git commit -m "Add trained wake word model from run ${{ inputs.run_id }}"
+          git pull --rebase origin main
+          git push

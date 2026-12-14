@@ -86,6 +86,7 @@ jobs:
           git config user.email "41898+github-actions[bot]@users.noreply.github.com"
           git add wakewords/$NAME.onnx
           git commit -m "Add trained wake word model: ${{ inputs.phrase }}"
+          git pull --rebase origin main
           git push
 
       - uses: actions/upload-artifact@v4
