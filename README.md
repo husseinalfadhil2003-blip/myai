@@ -2,12 +2,14 @@
 
 Your personal voice assistant, running on your own Windows PC with Ollama.
 
-* **Talk to it:** say "Sain" and your question, or type in the box. It answers in a natural
+* **Talk to it:** say **"Hey Sain"**, wait for the chime, then ask. Or type in the box. It answers in a natural
   voice (Piper), and you can pick the voice in the app. Click the glowing circle, or press Esc,
   to make it stop talking.
 * **Hears you properly:** Silero voice detection notices when you start and stop talking, and
-  Whisper (small.en) writes down what you said. A wake word model from openWakeWord is used
-  automatically when one is available.
+  Whisper (small.en) writes down what you said. The "Hey Sain" wake word is a custom
+  openWakeWord model trained for Sain (see `.github/workflows/train-wakeword.yml`), double-checked
+  by Whisper so random sounds don't wake it. If it wakes too easily or not easily enough, change
+  `wake_threshold` in Settings (lower = easier).
 * **Web:** it searches the internet, reads pages, and opens sites in your browser.
 * **WhatsApp:** it tells you who messaged, reads chats, and writes replies for you.
   It always reads the reply to you and waits for your yes before sending.
@@ -32,7 +34,7 @@ From then on, just double-click **Sain** on your Desktop.
 
 | Say or type | What happens |
 | --- | --- |
-| "Sain, what's the weather in Dubai?" | searches the web and answers |
+| "Hey Sain" ... (chime) ... "what's the weather in Dubai?" | searches the web and answers |
 | "Sain, open YouTube" | opens it in your browser |
 | "Sain, any new WhatsApp messages?" | lists unread chats with a short summary |
 | "Sain, what did Ahmed say?" | reads the chat with Ahmed |
