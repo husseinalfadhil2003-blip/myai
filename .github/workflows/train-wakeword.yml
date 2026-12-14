@@ -60,16 +60,8 @@ jobs:
 
       - name: Download training data
         run: |
-          cd $WORK
-          mkdir -p audioset
-          for part in bal_train09 bal_train08; do
-            wget -q -O audioset/$part.tar https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/$part.tar
-            tar -xf audioset/$part.tar -C audioset && rm audioset/$part.tar
-          done
           python $GITHUB_WORKSPACE/training/prepare_data.py $WORK
-          rm -rf audioset
-          wget -q https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/validation_set_features.npy
-          wget -q https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main/openwakeword_features_ACAV100M_2000_hrs_16bit.npy
+          rm -rf $WORK/audioset $WORK/dl
           ls -la $WORK; df -h /mnt
 
       - name: Train

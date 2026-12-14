@@ -1,31 +1,68 @@
-"""Download the background noise and room echo data used to train the wake word."""
+"""Download everything the wake word training needs: room echoes, background
+noise/music, and openWakeWord's pre-computed negative features."""
 import os
 import sys
+import tarfile
+from pathlib import Path
+
 import numpy as np
 import scipy.io.wavfile
 from tqdm import tqdm
 import datasets
+from huggingface_hub import hf_hub_download, list_repo_files
 
 work = sys.argv[1]
+os.chdir(work)
 
-rirs = os.path.join(work, "mit_rirs")
-os.makedirs(rirs, exist_ok=True)
+
+def save(path, array):
+    scipy.io.wavfile.write(path, 16000, (np.clip(array, -1, 1) * 32767).astype(np.int16))
+
+
+# 1. room echoes (MIT impulse responses)
+os.makedirs("mit_rirs", exist_ok=True)
 ds = datasets.load_dataset("davidscripka/MIT_environmental_impulse_responses",
                            split="train", streaming=True)
 for row in tqdm(ds, desc="room echoes"):
-    name = row["audio"]["path"].split("/")[-1]
-    scipy.io.wavfile.write(os.path.join(rirs, name), 16000,
-                           (row["audio"]["array"] * 32767).astype(np.int16))
+    save(os.path.join("mit_rirs", row["audio"]["path"].split("/")[-1]), row["audio"]["array"])
 
-# background noise: AudioSet parts (already 16 kHz after conversion below)
-out = os.path.join(work, "audioset_16k")
-os.makedirs(out, exist_ok=True)
-from pathlib import Path
-files = [str(p) for p in Path(os.path.join(work, "audioset")).glob("**/*.flac")]
-ads = datasets.Dataset.from_dict({"audio": files}).cast_column(
-    "audio", datasets.Audio(sampling_rate=16000))
-for row in tqdm(ads, desc="background"):
-    name = row["audio"]["path"].split("/")[-1].replace(".flac", ".wav")
-    scipy.io.wavfile.write(os.path.join(out, name), 16000,
-                           (row["audio"]["array"] * 32767).astype(np.int16))
-print("rirs:", len(os.listdir(rirs)), "background:", len(os.listdir(out)))
+# 2. background audio
+os.makedirs("background", exist_ok=True)
+got = 0
+try:  # AudioSet: a couple of the balanced-train parts
+    files = [f for f in list_repo_files("agkphysics/AudioSet", repo_type="dataset")
+             if "bal_train" in f and f.endswith(".tar")]
+    print("AudioSet parts found:", files[:5])
+    for f in files[:2]:
+        tar = hf_hub_download("agkphysics/AudioSet", f, repo_type="dataset", local_dir="dl")
+        with tarfile.open(tar) as t:
+            t.extractall("audioset")
+        os.remove(tar)
+    flacs = [str(p) for p in Path("audioset").glob("**/*.flac")]
+    ads = datasets.Dataset.from_dict({"audio": flacs}).cast_column(
+        "audio", datasets.Audio(sampling_rate=16000))
+    for row in tqdm(ads, desc="audioset"):
+        save(os.path.join("background", Path(row["audio"]["path"]).stem + ".wav"),
+             row["audio"]["array"])
+        got += 1
+except Exception as e:
+    print("AudioSet unavailable:", repr(e))
+
+try:  # Free Music Archive: about 2 hours of music
+    fma = datasets.load_dataset("rudraml/fma", name="small", split="train", streaming=True)
+    fma = iter(fma.cast_column("audio", datasets.Audio(sampling_rate=16000)))
+    for i in tqdm(range(240), desc="music"):
+        row = next(fma)
+        save(os.path.join("background", f"fma_{i}.wav"), row["audio"]["array"])
+        got += 1
+except Exception as e:
+    print("FMA unavailable:", repr(e))
+
+print("background clips:", got)
+if got < 100:
+    sys.exit("Not enough background audio to train with.")
+
+# 3. pre-computed features (negatives for training, and a validation set)
+for f in ("validation_set_features.npy", "openwakeword_features_ACAV100M_2000_hrs_16bit.npy"):
+    hf_hub_download("davidscripka/openwakeword_features", f, repo_type="dataset", local_dir=".")
+    print(f, os.path.getsize(f) // 2**20, "MB")

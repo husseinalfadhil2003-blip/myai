@@ -17,7 +17,7 @@ config.update({
     "piper_sample_generator_path": f"{work}/piper-sample-generator",
     "output_dir": f"{work}/my_custom_model",
     "rir_paths": [f"{work}/mit_rirs"],
-    "background_paths": [f"{work}/audioset_16k"],
+    "background_paths": [f"{work}/background"],
     "background_paths_duplication_rate": [1],
     "false_positive_validation_data_path": f"{work}/validation_set_features.npy",
     "feature_data_files": {"ACAV100M_sample": f"{work}/openwakeword_features_ACAV100M_2000_hrs_16bit.npy"},
